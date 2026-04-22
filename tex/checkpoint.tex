@@ -1,0 +1,190 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{times}
+\usepackage{cite}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage{amsmath}
+\usepackage{amssymb}
+
+\newcommand{\yes}{\checkmark}
+\newcommand{\no}{$\times$}
+
+\titlespacing*{\section}{0pt}{6pt}{3pt}
+\setlength{\parskip}{4pt}
+\setlength{\columnsep}{0.25in}
+
+\title{\vspace{-1.2cm}\textbf{Project Checkpoint}\vspace{-0.3cm}}
+\author{Milad Rezaei Hajidehi\\ CS 264: Storage Systems (Prof. Yang) \\ Harvard University}
+\date{}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\textbf{What We Did.} We surveyed and positioned our work against prior KV-cache tiering systems, finding that existing approaches either treat PCIe as a free pipe or restrict eviction to a single tier without agent-state awareness. We derived Qwen 2.5 72B architecture constants that ground all threshold calculations (320\,KB per token, 4\,KB per layer per token, 312\,ms DRAM round trip). We characterized tool-call duration distributions across three agent types on SWE-bench~\cite{yang2024swebench} and GAIA, identifying which workloads create idle windows large enough for tiering. We worked on design and collection of a trace format that captures per-tool-call KV-cache state directly from the vLLM block manager. Finally, we identified three open design challenges: PCIe bus queuing under concurrent load, layer selection for partial eviction, and benchmark positioning.
+
+\textbf{Architecture Constants Ground All Tier Calculations.} The Qwen 2.5 72B parameters below are fixed and publicly documented; every offload threshold and prefetch timing decision traces back to them. Prefill throughput is measured on a single H100 at batch size 1 and determines the recompute cost, which is the key alternative to eviction.
+
+\begin{table}[ht]
+\caption{Qwen 2.5 72B model and hardware parameters. $(\star)$~=~derived. Prefill TTFT rows are hardware estimates: HBM weight-streaming (144\,GB / 3.35\,TB/s) imposes a 43\,ms floor independent of $n$, so TTFT cannot be derived from throughput at short context.}
+\label{tab:params}
+\centering
+\small
+\begin{tabular}{ll}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Model & Qwen 2.5 72B Instruct \\
+Precision & bf16 (2 bytes/element) \\
+Layers ($L$) & 80 \\
+KV heads (GQA) & 8 \\
+Head dimension & 128 \\
+\midrule
+Bytes/token ($B_t$) $(\star)$ & $2{\times}80{\times}8{\times}128{\times}2 \approx 320$\,KB \\
+Bytes/layer/token ($B_\ell$) $(\star)$ & $2{\times}8{\times}128{\times}2 = 4{,}096$\,B \\
+Per-layer KV @ 2K tokens $(\star)$ & $\approx$8\,MB \\
+\midrule
+HBM3 BW (H100) & 3.35\,TB/s \\
+DDR5 DRAM BW & 100--200\,GB/s \\
+PCIe Gen4 BW ($W$) & 32\,GB/s \\
+NVMe seq.\ read BW & 7\,GB/s \\
+DRAM round trip (5\,GB) $(\star)$ & $\approx$312\,ms \\
+NVMe round trip (5\,GB) $(\star)$ & $\approx$1.4\,s \\
+\midrule
+Prefill throughput (H100) & $\approx$10{,}000\,tokens/s \\
+Prefill TTFT @ 100 tok $(\star)$ & $\approx$90\,ms \\
+Prefill TTFT @ 1K tok $(\star)$ & $\approx$120\,ms \\
+Recompute cost @ 2K tokens $(\star)$ & $\approx$200\,ms \\
+Recompute cost @ 8K tokens $(\star)$ & $\approx$820\,ms \\
+Recompute cost @ 32K tokens $(\star)$ & $\approx$3.3\,s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Numbers Determine When Offloading Beats Recompute.} For a given idle window $D$ and context length $n$, the eviction policy faces a choice between recomputing the KV cache from scratch (cost $n / \text{throughput}$) and offloading to a slower tier (cost $2 \times K \times B_\ell \times n / W$ for $K$ layers). For partial offload of $K$ bottom layers to DRAM, the optimal $K$ that fits within $D$ is:
+\[
+K^* = \min\!\left(L,\; \left\lfloor \frac{D \cdot W}{2 \cdot B_\ell \cdot n} \right\rfloor\right)
+\]
+For Qwen 2.5 72B ($B_\ell = 4096$\,B, $W = 32$\,GB/s) this simplifies to $K^* = \min(80,\; \lfloor D[\text{ms}] \times 3906 / n \rfloor)$. Three regimes follow directly from Table~\ref{tab:params}. First, when $D$ is shorter than the recompute cost ($<$200\,ms at 2K tokens), neither full offload nor partial offload recovers the HBM in time; the only viable strategy is TTL-in-HBM as in Continuum. Second, for moderate $D$ between the recompute cost and the full DRAM round trip (200--312\,ms at 2K tokens), partial offload with $K^*~<~80$ layers is the only option: each layer reclaims 8\,MB of HBM for a 0.5\,ms per-layer round-trip cost, always cheaper than the 2.5\,ms per-layer recompute cost. Third, once $D$ exceeds the full DRAM round trip ($>$312\,ms at 2K, $>$5\,s at 32K), full offload to DRAM dominates; at $D > 1.4$\,s the SSD tier becomes viable as well. Critically, the crossover shifts with context length: at 32K tokens the recompute cost (3.3\,s) exceeds the NVMe round trip (1.4\,s), so tiering is preferable to recompute for almost any tool-call duration, even without idle-window prediction.
+
+\textbf{Prior Systems Differ In What Triggers Eviction And Prefetch.} Continuum~\cite{continuum2024} retains the KV cache in HBM with a TTL set to predicted tool-call duration; it does not evict to slower tiers under HBM pressure, leaving the capacity problem unsolved. LMCache~\cite{li2024lmcache} disaggregates the KV cache across HBM, DRAM, SSD, and remote storage using LRU eviction; its policy is recency-based, not informed by predicted idle-window duration. Mooncake/HiCache~\cite{qin2025mooncake} organizes the KV cache in an L1/L2/L3 hierarchy and prefetches reactively on a cache miss; proactive prefetch during idle windows is absent. KVFlow~\cite{pomares2025kvflow} uses an agent step graph to schedule KV-cache retention across multi-agent workflows; it targets turn-taking multi-agent systems at a single tier rather than within-session idle windows across multiple tiers. IMPRESS~\cite{chen2025impress} assigns importance scores via offline calibration and performs partial KV loading; static calibration scores cannot adapt to per-session agent state. FlexGen~\cite{sheng2023flexgen} continuously offloads weights and KV cache to CPU and SSD for throughput-oriented batch inference; offload is continuous, not idle-window-driven. CacheGen~\cite{liu2024cachegen} compresses KV-cache tensors for fast inter-node transmission; it addresses transfer bandwidth, not placement or prefetch scheduling.
+
+\begin{table*}[t]
+\caption{Feature comparison with prior systems. \yes~=~present, \no~=~absent.}
+\label{tab:comparison}
+\centering
+\small
+\begin{tabular}{lccccc}
+\toprule
+\textbf{System} & \textbf{Multi-Tier} & \textbf{Agent-State Aware} & \textbf{Proactive Prefetch} & \textbf{Idle-Window Driven} & \textbf{Partial Eviction} \\
+\midrule
+Continuum~\cite{continuum2024}      & \no  & \no  & \no  & \yes & \no  \\
+LMCache~\cite{li2024lmcache}        & \yes & \no  & \no  & \no  & \no  \\
+Mooncake~\cite{qin2025mooncake}     & \yes & \no  & \no  & \no  & \no  \\
+KVFlow~\cite{pomares2025kvflow}     & \no  & \yes & \yes & \no  & \no  \\
+IMPRESS~\cite{chen2025impress}      & \no  & \no  & \no  & \no  & \yes \\
+\textbf{This Work}                  & \yes & \yes & \yes & \yes & \yes \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\textbf{We Target Agents With Flat Prefix Structure And Tool Calls Long Enough To Amortize Tier Transfer.} We restrict to agents with branching factor 1 per session; tree-of-thought and parallel sub-agent workflows are out of scope.
+
+\begin{table*}[t]
+\caption{Agent taxonomy. Mean duration estimated from benchmark data. Sweet spot identifies the subtype whose idle window reliably exceeds the tier round-trip. Collecting these traces from real agent runs is itself a research contribution; no prior work reports these distributions.}
+\label{tab:taxonomy}
+\centering
+\small
+\begin{tabular}{p{1.5cm}p{2.6cm}p{1.7cm}p{1.0cm}p{1.4cm}p{5.0cm}}
+\toprule
+\textbf{Agent} & \textbf{Tool Subtypes} & \textbf{Duration Range} & \textbf{Mean} & \textbf{Tier Reach} & \textbf{Sweet Spot} \\
+\midrule
+SWE Coding & bash: test, compile, file\_op; str\_replace\_editor & $<$1s -- 60s & $\sim$20s & DRAM + SSD & Test/compile subtypes: mean 20s $\gg$ NVMe RT (1.4s); high loop regularity enables accurate prefetch scheduling \\
+\addlinespace
+RAG Research & web\_search, fetch\_url & 0.5s -- 15s & $\sim$3s & DRAM & All tools exceed DRAM threshold (312ms); predictable retrieve-reason loop yields stable prefetch timing \\
+\addlinespace
+Data Analysis & python\_exec: data\_load, compute, plot & $<$1s -- min & $\sim$30s & DRAM + SSD & Compute/data\_load subtypes: widest duration spread and most sequential pattern; best fit for predictive prefetch \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\textbf{The Trace Records Ground-Truth KV-Cache State From vLLM At Every Tool-Call Boundary.} The fields \texttt{kv\_tokens\_before} and \texttt{kv\_tokens\_after} give the number of tokens resident in HBM immediately before and after each tool call, directly comparable to the constants in Table~\ref{tab:params}. Two relative time anchors (\texttt{from\_request} and \texttt{from\_received}) capture the client-side and server-side view of the idle window, enabling measurement of queuing delay under concurrent load.
+
+{\scriptsize
+\begin{verbatim}
+{ "trace_id": "<agent>_<benchmark>_<task>_<ts>",
+ "agent_type": "swe|rag|data_analysis",
+ "model": "qwen2.5-72b",
+ "outcome": "success|failure|timeout",
+ "turns": [{
+  "turn_id": <int>, "prompt_tokens": <int>,
+  "request_issued_ts": "<ISO8601>",
+  "request_received_ts": "<ISO8601>",
+  "tool_calls": [{
+   "tool_name": "bash|web_search|...",
+   "tool_subtype": "test|compile|...",
+   "start_ts": "<ISO8601>", "end_ts": "<ISO8601>",
+   "duration_ms": <int>,
+   "rel_start_from_request_ms": <int>,
+   "rel_end_from_request_ms": <int>,
+   "rel_start_from_received_ms": <int>,
+   "rel_end_from_received_ms": <int>,
+   "kv_tokens_before": <int>,
+   "kv_tokens_after": <int>,
+   "kv_size_before_bytes": <int>,
+   "kv_size_after_bytes": <int>
+  }]
+ }]
+}
+\end{verbatim}}
+
+\textbf{This Schema Is A Standalone Contribution: The First Structured Format For Per-Tool-Call KV-Cache State.}
+
+\textbf{PCIe Contention Makes Prior Tier Thresholds Optimistic.} LMCache, Mooncake, and FlexGen treat PCIe bandwidth as a fixed constant rather than a shared queued resource. Under concurrent load, if $N$ sessions initiate offloads simultaneously, session $k$ waits for $k{-}1$ transfers to complete, making round-trip latency grow as $O(N)$ rather than the constant 312\,ms from Table~\ref{tab:params}. The Week 3 simulator must model the PCIe bus as an M/G/1 queue; the Table~\ref{tab:params} thresholds become lower bounds, not operational targets.
+
+\textbf{Partial Eviction Needs A Layer-Selection Policy.} At the per-layer granularity the KV cache for one Qwen 2.5 72B layer at 2048 tokens is approximately 8\,MB, transferable in roughly 0.25\,ms, small enough that layer-by-layer streaming with pipeline overlap is feasible. The recommended policy evicts bottom layers first: upper layers have more concentrated task-critical attention patterns, and the final residual stream driving next-token prediction comes from the last layer. A calibration-based refinement analogous to IMPRESS at the layer level could pin anomalously important middle layers in HBM regardless of position.
+
+\textbf{Standardized Competition Repositories Raise A Positioning Question.} These frameworks provide pre-implemented baselines (LRU, importance-weighted eviction), standard metrics (cache hit rate, TTFT, tier utilization), and controlled conditions for comparison without a bespoke simulator. The trace collection for Weeks 1 and 2 is unaffected: the same measurements feed either a custom simulator or a competition harness. The choice is between a systems paper (novel tiered implementation) and a policy paper (novel agent-aware policy on a community-standard benchmark).
+
+\textbf{AI Usage Plan.} Traces were collected by instrumenting vLLM's block manager and running agent workloads on SWE-bench and GAIA; the trace collection framework described above is now in place. With this infrastructure established, we run two autonomous AI coding agents, Claude Code and Karpathy's AutoSearch, on the simulator codebase to discover and implement KV-cache tiering strategies. Each agent is evaluated in two settings: purely autonomous with no task-specific context, and with structured instructions describing the expected trace format and the KV-cache tiering design space. The primary target is the trace-driven simulator; if time permits, the same agents are applied to the LMCache policy implementation directly.
+
+\bibliographystyle{plain}
+\begin{thebibliography}{10}
+
+\bibitem{continuum2024}
+Hanchen Li et al., ``Continuum: Serving AI agents with scalable long-context efficiency,'' \emph{arXiv:2511.02230}, 2024.
+
+\bibitem{li2024lmcache}
+G.~Li et al., ``LMCache: A knowledge delivery network for efficient LLM inference,'' \emph{arXiv:2510.09665}, 2024.
+
+\bibitem{qin2025mooncake}
+R.~Qin et al., ``Mooncake: Trading more storage for less computation,'' \emph{FAST}, 2025.
+
+\bibitem{pomares2025kvflow}
+A.~Pomares-Quimbaya et al., ``KVFlow: Efficient KV cache management for accelerating agentic LLM workflows,'' \emph{NeurIPS}, 2025.
+
+\bibitem{chen2025impress}
+Y.~Chen et al., ``IMPRESS: Importance-guided partial KV cache loading for efficient long-context LLM inference,'' \emph{FAST}, 2025.
+
+\bibitem{sheng2023flexgen}
+Y.~Sheng et al., ``FlexGen: High-throughput generative inference of large language models with a single GPU,'' \emph{ICML}, 2023.
+
+\bibitem{liu2024cachegen}
+Y.~Liu et al., ``CacheGen: KV cache compression and streaming for fast large language model serving,'' \emph{SIGCOMM}, 2024.
+
+\bibitem{yang2024swebench}
+J.~Yang et al., ``SWE-bench: Can language models resolve real-world GitHub issues?'' \emph{ICLR}, 2024.
+
+\bibitem{yao2023react}
+S.~Yao et al., ``ReAct: Synergizing reasoning and acting in language models,'' \emph{ICLR}, 2023.
+
+\bibitem{kwon2023vllm}
+W.~Kwon et al., ``Efficient memory management for large language model serving with PagedAttention,'' \emph{SOSP}, 2023.
+
+\end{thebibliography}
+
+\end{document}

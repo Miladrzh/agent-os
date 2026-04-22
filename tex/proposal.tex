@@ -1,0 +1,109 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{times}
+\usepackage{cite}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{titlesec}
+ 
+\titlespacing*{\section}{0pt}{6pt}{3pt}
+\setlength{\parskip}{4pt}
+\setlength{\columnsep}{0.25in}
+ 
+\title{\vspace{-1.2cm}\textbf{Designing a Scheduler and Tiered KV-Cache Manager\\for Tool-Calling AI Agents}\vspace{-0.3cm}}
+\author{Milad Rezaei Hajidehi\\ CS 264: Storage Systems (Prof. Yang) \\ Harvard University}
+\date{}
+ 
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+ 
+% ---- PARAGRAPH 1: Context and Problem ----
+\textbf{The KV-cache is the Central Bottleneck in LLM Serving and Agentic AI.}
+During autoregressive generation, transformer models cache key-value pairs from prior tokens to avoid redundant computation~\cite{vaswani2017attention}. For a 70B-parameter model at 2048 tokens, a single session's KV-cache can exceed 5\,GB, and serving hundreds of concurrent sessions can exhaust even the largest HBM capacities on modern GPUs~\cite{kwon2023vllm}. This significantly reduce batching opportunity and hence overall throughput. Serving systems like vLLM and SGLang have introduced paged memory management and prefix-sharing to mitigate this~\cite{kwon2023vllm, zheng2024sglang}, but they operate within a single memory tier. The problem grows worse with agentic workloads, where models iteratively call tools, observe results, and plan next steps. In these settings, the KV-cache becomes long-lived and highly variable in reuse, and tool calls introduce idle periods during which the cached state is not accessed but continues to occupy scarce HBM.
+ 
+% ---- PARAGRAPH 2: Core Intuition ----
+\textbf{Agentic Workloads have Predictable Behaviour in Memory Access and Tool-Call.}
+When an agent calls an external tool (a web search, code execution, or API request), the KV-cache for that session is not accessed for the duration of the call, anywhere from milliseconds for a calculator to tens of seconds for a test-suite execution~\cite{yang2024swebench}. During this window, the GPU could serve other requests, but only if HBM is available. This creates a natural opportunity: offload the idle session's KV-cache to a slower tier (DRAM or SSD) to free HBM for other sessions, then prefetch it back before inference resumes. Agents are also not random; they follow recurring patterns like retrieve-reason-act loops, retry cycles, and multi-step plans with shared prefixes~\cite{yao2023react}. This makes both the next prefix needed and the duration of the upcoming idle window partially predictable.
+ 
+% ---- PARAGRAPH 3: Thesis ----
+\textbf{A Tiered KV-cache Storage and Scheduler That Exploits Predictable Agents Behaviour to Optimize Latency, Throughput, and Memory Usage of AI Agents.}
+We propose a system to manage KV-cache entries across HBM, DRAM, and SSD by deciding when to offload (at the start of a tool call), where to offload (which tier, based on expected idle duration and reuse likelihood), when to prefetch (during the idle window, before inference resumes), and what eviction policy to use. These decisions involve a fundamental tradeoff: latency (time to resume inference after a tool call), throughput (concurrent sessions served), and memory cost (HBM consumed) cannot all be minimized at once. Tool-call duration prediction shifts the Pareto frontier: with accurate prediction of idle-window length, the system can offload more aggressively (improving throughput) while prefetching the right entries in time (preserving latency). The right balance also depends on hardware: a system with high PCIe bandwidth and fast NVMe can afford more aggressive offloading than one with a slower interconnect, so the policy must be hardware-aware.
+ 
+% ---- PARAGRAPH 4: Design Space ----
+\textbf{Design Space and Design Decisions.}
+The first dimension is \textit{access pattern} characterization: agentic workloads produce KV-cache entries that form a prefix tree, and different agent types (coding agents, browsing agents, retrieval-augmented pipelines) produce different tree shapes, reuse distances, and branching factors. Understanding these patterns tells us what to cache. The second dimension is \textit{tier placement}: given limited HBM, which entries stay in HBM, which get demoted to DRAM, and which go to SSD? This depends on how likely an entry is to be reused, how expensive it is to recompute, and how large it is. The third dimension is when to \textit{evict}: a tool call that is about to start signals an idle window, and entries unlikely to be needed after the tool returns are candidates for demotion. The fourth dimension is \textit{prefetching}: if we can predict which tool the agent will call next and how long it will take, we know how much data we can pull back from slower tiers before inference resumes. A 3-second web search gives time to prefetch from DRAM but not SSD; a 30-second test execution gives time for both. A fifth dimension is the recompute-vs-retrieve decision: for some entries, it may be cheaper to recompute the KV-cache from the original tokens than to fetch it from a slow tier, especially for short prefixes or when SSD bandwidth is saturated. Finally, the tier configuration itself is a knob: 2-tier (HBM/DRAM) vs.\ 3-tier (HBM/DRAM/SSD), with bandwidths spanning $\sim$3\,TB/s down to $\sim$5\,GB/s, and the granularity of movement (full-sequence vs.\ prefix-chunk) affects how precisely we can manage each tier.
+ 
+% ---- Project stages ----
+\textbf{Project scope and stages.}
+The semester focuses on single-agent optimization. \textbf{Stage~1:} Build a trace-driven simulator for one agent session, characterize KV-cache access patterns, and evaluate tiering and prefetching policies across the latency, throughput, and memory tradeoffs. \textbf{Stage~2 (future work): Homogeneous batch.} Extend to concurrent sessions of the same agent type, where HBM contention forces real eviction decisions and the throughput axis becomes meaningful. \textbf{Stage~3 (future work): Heterogeneous agents.} Mixed workloads with different tool-call profiles sharing a GPU, requiring policies that adapt per agent type.
+ 
+% ---- Milestones and timing ----
+ 
+\textbf{Milestones and timing.}
+ 
+\textbf{75\% goal:} A working trace-driven simulator for a single agent with 3-tier storage, evaluating 3+ eviction/prefetch policies. Produce figures showing latency vs.\ HBM usage under each policy for representative agentic traces.
+ 
+\textbf{100\% goal:} Implement a simple tool-call duration predictor (frequency-based or prefix-tree) and show that prediction-aware prefetching shifts the Pareto frontier relative to reactive baselines for a single agent.
+ 
+\textbf{125\% goal:} Extend to batched homogeneous agents with HBM contention. Explore model-selection as an additional knob (use a smaller model when the predicted idle window is long).
+ 
+% ---- Related Work and Challenges ----
+\textbf{Related work and challenges.}
+PagedAttention~\cite{kwon2023vllm} introduced virtual-memory-style KV-cache management but operates within a single tier. CacheGen~\cite{liu2024cachegen} compresses KV-cache for storage and transmission but does not consider tiering or prefetching. FlexGen~\cite{sheng2023flexgen} offloads to CPU and SSD for throughput-oriented batch inference but targets offline settings, not the tool-call-driven idle windows that arise in agentic workloads. ExtMem~\cite{jalalian2024extmem} provides a user-space framework for application-aware virtual memory management with pluggable eviction and prefetching policies, making it a natural substrate for building tiered KV-cache management without kernel modifications. Challenges include obtaining or synthesizing realistic agentic traces with tool-call timing, modeling the interaction between prefetch traffic and inference traffic on shared PCIe bandwidth, and validating that a lightweight predictor actually improves over reactive policies.
+ 
+% ---- Long-term vision ----
+\textbf{Long-term vision.}
+Beyond optimizing a single workload, the broader goal is to build a general cost model for KV-cache tiering in the spirit of the data calculator~\cite{idreos2019design}. Every tiering policy (eviction rule, prefetch strategy, tier count) is a point in a design space, and the latency-throughput-memory tradeoff mirrors the RUM conjecture~\cite{athanassoulis2016rum}: no policy minimizes all three. A calculator that takes a workload profile and outputs the right policy configuration would let practitioners reason about designs rather than guess. The semester project builds the empirical foundation (traces, simulator, policies) that such a calculator would eventually be trained or validated against.
+ 
+% ---- PARAGRAPH 6: Timeline ----
+\textbf{Five-week timeline to a working prototype.}
+ 
+\textbf{Week 1:} Literature review and agent taxonomy. Survey existing KV-cache management systems, agentic LLM benchmarks, and tiered storage approaches. Identify 2--3 representative agent types (e.g.\ coding, browsing, RAG) and their tool-call profiles. Select or design trace formats.
+ 
+\textbf{Week 2:} Trace infrastructure. Generate or collect KV-cache traces with tool-call annotations for the selected agent types. Produce characterization plots: reuse distance distributions, prefix sharing ratios, and tool-call duration distributions.
+ 
+\textbf{Week 3:} Single-agent simulator. Implement a 3-tier (HBM/DRAM/SSD) simulator with configurable bandwidth and capacity. Start with LRU eviction as a baseline and verify against back-of-the-envelope latency calculations.
+ 
+\textbf{Week 4:} Policies and prediction. Add prefix-aware eviction and a frequency-based tool-call duration predictor. Use predicted idle-window length to drive prefetch decisions. Deliverable: comparison of reactive vs.\ predictive prefetching for a single agent.
+ 
+\textbf{Week 5:} Evaluation and write-up. Sweep the design space, produce tradeoff plots across the three axes, and write the final report. Deliverable: final report and presentation.
+ 
+\bibliographystyle{plain}
+\begin{thebibliography}{10}
+\bibitem{vaswani2017attention}
+A.~Vaswani et al., ``Attention is all you need,'' \emph{NeurIPS}, 2017.
+ 
+\bibitem{kwon2023vllm}
+W.~Kwon et al., ``Efficient memory management for large language model serving with PagedAttention,'' \emph{SOSP}, 2023.
+ 
+\bibitem{zheng2024sglang}
+L.~Zheng et al., ``SGLang: Efficient execution of structured language model programs,'' \emph{arXiv:2312.07104}, 2024.
+ 
+\bibitem{yang2024swebench}
+J.~Yang et al., ``SWE-bench: Can language models resolve real-world GitHub issues?'' \emph{ICLR}, 2024.
+ 
+\bibitem{yao2023react}
+S.~Yao et al., ``ReAct: Synergizing reasoning and acting in language models,'' \emph{ICLR}, 2023.
+ 
+\bibitem{liu2024cachegen}
+Y.~Liu et al., ``CacheGen: KV cache compression and streaming for fast large language model serving,'' \emph{SIGCOMM}, 2024.
+ 
+\bibitem{sheng2023flexgen}
+Y.~Sheng et al., ``FlexGen: High-throughput generative inference of large language models with a single GPU,'' \emph{ICML}, 2023.
+ 
+\bibitem{idreos2019design}
+S.~Idreos et al., ``The data calculator: Data structure design and cost synthesis from first principles, and learned cost models,'' \emph{SIGMOD}, 2018.
+ 
+\bibitem{athanassoulis2016rum}
+M.~Athanassoulis et al., ``Designing access methods: The RUM conjecture,'' \emph{EDBT}, 2016.
+ 
+\bibitem{jalalian2024extmem}
+S.~Jalalian et al., ``ExtMem: Enabling application-aware virtual memory management for data-intensive applications,'' \emph{USENIX ATC}, 2024.
+ 
+\end{thebibliography}
+ 
+\end{document}
+ 
